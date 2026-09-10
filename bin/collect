@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Collect Thunderbird calendar events into one display-ready JSON record.
+
+Thunderbird keeps its calendars in SQLite under <profile>/calendar-data/:
+cache.sqlite holds the offline cache of network (CalDAV, ICS) calendars and
+local.sqlite holds "storage" calendars. Both use the same schema. This script
+snapshots them (Thunderbird holds them open in WAL mode), expands recurrences
+inside a window around today, and writes a map of day -> events that the
+clock's calendar panel reads to draw its dots.
+
+Writes:
+  $XDG_STATE_HOME/omarchy/thunderbird-calendar/events.json
+
+Usage: collect [--days-back N] [--days-ahead N] [--profile DIR]
+
+Only the standard library is required. If python-dateutil is installed it is
+used for RRULE expansion, which covers every rule Thunderbird can produce; the
+built-in fallback handles DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT,
+UNTIL and a plain BYDAY list, which is what ordinary calendars contain.
+"""
+
+import argparse
+import configparser
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import zoneinfo
+
+try:
+    from dateutil import rrule as du_rrule
+except ImportError:  # pragma: no cover - optional dependency
+    du_rrule = None
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or f"{HOME}/.local/state", "omarchy", "thunderbird-calendar")
+RECORD_PATH = os.path.join(STATE_DIR, "events.json")
+
+# calStorageCalendar item flags (comm-central: calendar/base/src/CalStorageCalendar).
+FLAG_ALLDAY = 8
+FLAG_RECURRENCE = 16
+
+WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+
+
+# ------------------------------------------------------------------ profile
+
+def thunderbird_roots():
+    return [
+        f"{HOME}/.thunderbird",
+        f"{HOME}/.var/app/org.mozilla.Thunderbird/.thunderbird",
+        f"{HOME}/snap/thunderbird/common/.thunderbird",
+    ]
+
+
+def find_profile(explicit=None):
+    """The profile Thunderbird actually starts with: the install's default,
+    then any profile flagged Default=1, then the first one listed."""
+    if explicit:
+        return explicit if os.path.isdir(explicit) else None
+    for root in thunderbird_roots():
+        ini = os.path.join(root, "profiles.ini")
+        if not os.path.exists(ini):
+            continue
+        cp = configparser.RawConfigParser()
+        cp.optionxform = str
+        try:
+            cp.read(ini, encoding="utf-8")
+        except configparser.Error:
+            continue
+
+        def resolve(section):
+            path = cp.get(section, "Path", fallback=None)
+            if not path:
+                return None
+            if cp.get(section, "IsRelative", fallback="1") == "1":
+                path = os.path.join(root, path)
+            return path if os.path.isdir(path) else None
+
+        for section in cp.sections():
+            if section.startswith("Install"):
+                default = cp.get(section, "Default", fallback=None)
+                if default:
+                    candidate = os.path.join(root, default)
+                    if os.path.isdir(candidate):
+                        return candidate
+        profiles = [s for s in cp.sections() if s.startswith("Profile")]
+        for section in profiles:
+            if cp.get(section, "Default", fallback="0") == "1":
+                found = resolve(section)
+                if found:
+                    return found
+        for section in profiles:
+            found = resolve(section)
+            if found:
+                return found
+    return None
+
+
+def read_calendar_registry(profile):
+    """Name, colour and disabled state per calendar id, from prefs.js."""
+    registry = {}
+    pattern = re.compile(r'^user_pref\("calendar\.registry\.([^.]+)\.([^"]+)",\s*(.+)\);\s*$')
+    try:
+        with open(os.path.join(profile, "prefs.js"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                match = pattern.match(line.strip())
+                if not match:
+                    continue
+                cal_id, key, raw = match.groups()
+                raw = raw.strip()
+                if raw in ("true", "false"):
+                    value = raw == "true"
+                elif raw.startswith('"'):
+                    try:
+                        value = json.loads(raw)
+                    except ValueError:
+                        value = raw.strip('"')
+                else:
+                    value = raw
+                registry.setdefault(cal_id, {})[key] = value
+    except OSError:
+        pass
+    return registry
+
+
+# ------------------------------------------------------------------- sqlite
+
+def snapshot(path, tmpdir):
+    """Copy the database with its WAL and shm sidecars so we read a consistent
+    view without taking locks on a file Thunderbird has open."""
+    target = os.path.join(tmpdir, os.path.basename(path))
+    for ext in ("", "-wal", "-shm"):
+        if os.path.exists(path + ext):
+            shutil.copy2(path + ext, target + ext)
+    return target
+
+
+def local_tz():
+    return dt.datetime.now().astimezone().tzinfo
+
+
+def to_local(us, tz_name, allday):
+    """Thunderbird stores microseconds since the epoch. Zoned times are real
+    instants; floating and all-day values are wall-clock stamps written as if
+    they were UTC, so their UTC components are the answer."""
+    stamp = dt.datetime.fromtimestamp(us / 1_000_000, dt.timezone.utc)
+    if allday or not tz_name or tz_name == "floating":
+        return stamp.replace(tzinfo=None)
+    try:
+        zone = zoneinfo.ZoneInfo(tz_name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        zone = None
+    if zone is not None:
+        stamp = stamp.astimezone(zone)
+    return stamp.astimezone(local_tz()).replace(tzinfo=None)
+
+
+# --------------------------------------------------------------- recurrence
+
+def parse_ical_lines(text):
+    lines = []
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        raw = raw.strip()
+        if not raw:
+            continue
+        name, _, value = raw.partition(":")
+        name, _, params = name.partition(";")
+        lines.append((name.upper(), params, value))
+    return lines
+
+
+def parse_ical_date(value):
+    value = value.strip()
+    if value.endswith("Z"):
+        value = value[:-1]
+    for fmt in ("%Y%m%dT%H%M%S", "%Y%m%d"):
+        try:
+            return dt.datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def expand_rrule_fallback(rule, start, lo, hi):
+    """Enough RRULE to cover ordinary calendars without dateutil."""
+    parts = dict(p.split("=", 1) for p in rule.split(";") if "=" in p)
+    freq = parts.get("FREQ", "").upper()
+    interval = max(1, int(parts.get("INTERVAL", "1") or 1))
+    count = int(parts["COUNT"]) if parts.get("COUNT") else None
+    until = parse_ical_date(parts["UNTIL"]) if parts.get("UNTIL") else None
+    byday = [d for d in parts.get("BYDAY", "").split(",") if d]
+    if any(ch.isdigit() or ch in "+-" for d in byday for ch in d):
+        raise ValueError("BYDAY with ordinals")
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
+        raise ValueError(f"FREQ={freq or '?'}")
+
+    out = []
+    emitted = 0
+    if freq == "WEEKLY" and byday:
+        wanted = sorted(WEEKDAYS[d] for d in byday if d in WEEKDAYS)
+        week_start = start - dt.timedelta(days=start.weekday())
+        week = 0
+        while True:
+            base = week_start + dt.timedelta(weeks=week * interval)
+            if base.date() > hi or (until and base > until + dt.timedelta(days=7)):
+                break
+            for wd in wanted:
+                occ = base + dt.timedelta(days=wd)
+                if occ < start:
+                    continue
+                if until and occ > until:
+                    return out
+                emitted += 1
+                if count and emitted > count:
+                    return out
+                if lo <= occ.date() <= hi:
+                    out.append(occ)
+            week += 1
+            if week > 6000:
+                break
+        return out
+
+    i = 0
+    while True:
+        if freq == "DAILY":
+            occ = start + dt.timedelta(days=i * interval)
+        elif freq == "WEEKLY":
+            occ = start + dt.timedelta(weeks=i * interval)
+        elif freq == "MONTHLY":
+            month_index = start.month - 1 + i * interval
+            year, month = start.year + month_index // 12, month_index % 12 + 1
+            try:
+                occ = start.replace(year=year, month=month)
+            except ValueError:
+                i += 1
+                if i > 100000:
+                    break
+                continue  # e.g. the 31st in a short month: skipped, as Thunderbird does
+        else:
+            try:
+                occ = start.replace(year=start.year + i * interval)
+            except ValueError:
+                occ = start.replace(year=start.year + i * interval, day=28)
+        i += 1
+        emitted += 1
+        if count and emitted > count:
+            break
+        if until and occ > until:
+            break
+        if occ.date() > hi:
+            break
+        if occ.date() >= lo:
+            out.append(occ)
+        if i > 100000:
+            break
+    return out
+
+
+def expand_recurrence(ical, start, lo, hi, warnings, title):
+    """Occurrence start datetimes (naive local) for a recurring master."""
+    lines = parse_ical_lines(ical)
+    occurrences = set()
+    exdates = set()
+    for name, _params, value in lines:
+        if name == "RRULE":
+            if du_rrule is not None:
+                try:
+                    rule = du_rrule.rrulestr(value, dtstart=start, ignoretz=True)
+                    lo_dt = dt.datetime.combine(lo, dt.time.min)
+                    hi_dt = dt.datetime.combine(hi, dt.time.max)
+                    occurrences.update(rule.between(lo_dt, hi_dt, inc=True))
+                    continue
+                except Exception as exc:  # fall back rather than lose the event
+                    warnings.append(f"dateutil rejected rule for '{title}': {exc}")
+            try:
+                occurrences.update(expand_rrule_fallback(value, start, lo, hi))
+            except (ValueError, KeyError) as exc:
+                warnings.append(f"Unsupported RRULE for '{title}' ({exc}); showing first occurrence only")
+                if lo <= start.date() <= hi:
+                    occurrences.add(start)
+        elif name == "RDATE":
+            for piece in value.split(","):
+                parsed = parse_ical_date(piece)
+                if parsed and lo <= parsed.date() <= hi:
+                    occurrences.add(parsed)
+        elif name == "EXDATE":
+            for piece in value.split(","):
+                parsed = parse_ical_date(piece)
+                if parsed:
+                    exdates.add(parsed.date())
+    return [occ for occ in occurrences if occ.date() not in exdates]
+
+
+# ------------------------------------------------------------------ collect
+
+def collect(profile, lo, hi):
+    registry = read_calendar_registry(profile)
+    calendars = {}
+    for cal_id, prefs in registry.items():
+        if prefs.get("disabled") is True:
+            continue
+        calendars[cal_id] = {
+            "id": cal_id,
+            "name": str(prefs.get("name") or cal_id),
+            "color": str(prefs.get("color") or ""),
+            "type": str(prefs.get("type") or ""),
+        }
+
+    days = {}
+    warnings = []
+    seen = 0
+
+    def add(day, entry):
+        nonlocal seen
+        if lo <= day <= hi:
+            days.setdefault(day.isoformat(), []).append(entry)
+            seen += 1
+
+    def add_span(start, end, allday, entry):
+        first = start.date()
+        last = end.date() if end is not None else first
+        if allday and last > first:
+            last -= dt.timedelta(days=1)  # DTEND is exclusive
+        elif not allday and end is not None and end.time() == dt.time.min and last > first:
+            last -= dt.timedelta(days=1)  # a timed event ending exactly at midnight
+        day = first
+        while day <= last and day <= hi:
+            add(day, entry)
+            day += dt.timedelta(days=1)
+
+    data_dir = os.path.join(profile, "calendar-data")
+    with tempfile.TemporaryDirectory(prefix="tb-cal-") as tmpdir:
+        for name in ("cache.sqlite", "local.sqlite"):
+            path = os.path.join(data_dir, name)
+            if not os.path.exists(path):
+                continue
+            db = snapshot(path, tmpdir)
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                rules = {}
+                for item_id, cal_id, ical in con.execute("SELECT item_id, cal_id, icalString FROM cal_recurrence"):
+                    rules.setdefault((cal_id, item_id), []).append(str(ical or ""))
+
+                rows = con.execute(
+                    "SELECT cal_id, id, title, event_start, event_end, event_start_tz, event_end_tz, "
+                    "flags, recurrence_id, recurrence_id_tz, ical_status FROM cal_events "
+                    "WHERE event_start IS NOT NULL"
+                ).fetchall()
+            finally:
+                con.close()
+
+            # Exceptions first: an occurrence a modified instance replaces
+            # must not also be drawn where the rule would have put it.
+            replaced = {}
+            for row in rows:
+                cal_id, item_id, _t, _s, _e, _stz, _etz, flags, rid, rid_tz, _status = row
+                if rid is not None:
+                    allday = bool((flags or 0) & FLAG_ALLDAY)
+                    replaced.setdefault((cal_id, item_id), set()).add(to_local(rid, rid_tz, allday).date())
+
+            for row in rows:
+                cal_id, item_id, title, s, e, stz, etz, flags, rid, _rid_tz, status = row
+                if cal_id not in calendars:
+                    if cal_id in registry:
+                        continue  # disabled calendar
+                    calendars[cal_id] = {"id": cal_id, "name": cal_id, "color": "", "type": ""}
+                if str(status or "").upper() == "CANCELLED":
+                    continue
+                flags = int(flags or 0)
+                allday = bool(flags & FLAG_ALLDAY)
+                start = to_local(s, stz, allday)
+                end = to_local(e, etz, allday) if e is not None else None
+                duration = (end - start) if end is not None else dt.timedelta(0)
+                cal = calendars[cal_id]
+                entry = {
+                    "title": str(title or "(untitled)"),
+                    "allDay": allday,
+                    "time": "" if allday else start.strftime("%H:%M"),
+                    "calendar": cal["name"],
+                    "color": cal["color"],
+                }
+
+                is_master = rid is None and (flags & FLAG_RECURRENCE) and (cal_id, item_id) in rules
+                if not is_master:
+                    add_span(start, end, allday, entry)
+                    continue
+
+                skip = replaced.get((cal_id, item_id), set())
+                for occ in expand_recurrence("\n".join(rules[(cal_id, item_id)]), start, lo, hi, warnings, entry["title"]):
+                    if occ.date() in skip:
+                        continue
+                    occ_entry = dict(entry)
+                    occ_entry["time"] = "" if allday else occ.strftime("%H:%M")
+                    add_span(occ, occ + duration if end is not None else None, allday, occ_entry)
+
+    for key in days:
+        days[key].sort(key=lambda item: (not item["allDay"], item["time"], item["title"].lower()))
+
+    return {
+        "updatedAtMs": int(time.time() * 1000),
+        "profile": profile,
+        "calendarDataDir": data_dir,
+        "windowStart": lo.isoformat(),
+        "windowEnd": hi.isoformat(),
+        "calendars": sorted(calendars.values(), key=lambda c: c["name"].lower()),
+        "eventCount": seen,
+        "days": dict(sorted(days.items())),
+        "warnings": warnings,
+        "error": "",
+    }
+
+
+def write_record(record):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".events-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, RECORD_PATH)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--days-back", type=int, default=90)
+    parser.add_argument("--days-ahead", type=int, default=400)
+    parser.add_argument("--profile", default=None)
+    args = parser.parse_args()
+
+    today = dt.date.today()
+    lo = today - dt.timedelta(days=max(0, args.days_back))
+    hi = today + dt.timedelta(days=max(1, args.days_ahead))
+
+    profile = find_profile(args.profile)
+    if not profile:
+        write_record({
+            "updatedAtMs": int(time.time() * 1000), "profile": "", "calendarDataDir": "",
+            "calendars": [], "eventCount": 0, "days": {}, "warnings": [],
+            "error": "No Thunderbird profile found",
+        })
+        print("No Thunderbird profile found", file=sys.stderr)
+        return 1
+
+    try:
+        record = collect(profile, lo, hi)
+    except Exception as exc:  # keep the last good record's shape but say what broke
+        write_record({
+            "updatedAtMs": int(time.time() * 1000), "profile": profile,
+            "calendarDataDir": os.path.join(profile, "calendar-data"),
+            "calendars": [], "eventCount": 0, "days": {}, "warnings": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        print(f"collect failed: {exc}", file=sys.stderr)
+        return 1
+
+    write_record(record)
+    for warning in record["warnings"]:
+        print(warning, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

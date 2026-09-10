@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "dan.thunderclock",
+  "name": "Thunderclock",
+  "version": "1.0.0",
+  "author": "Forsythe McSquiddington",
+  "license": "MIT",
+  "description": "Thunderclock — the Omarchy clock and calendar popup with a dot on every day that has a Thunderbird event, and a nudge on the bar label when one is coming up.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Thunderclock",
+    "description": "Date/time label with a calendar popup. Days with Thunderbird events carry a dot and a hover tooltip listing them; the bar label shows a dot when today has an event.",
+    "category": "Time",
+    "allowMultiple": false,
+    "defaults": {
+      "barDot": true,
+      "barDotLookahead": 0,
+      "dayTooltips": true,
+      "refreshIntervalSec": 300,
+      "daysBack": 90,
+      "daysAhead": 400
+    },
+    "schema": [
+      {
+        "key": "barDot",
+        "type": "boolean",
+        "label": "Dot on the bar clock when an event is coming up",
+        "defaultValue": true
+      },
+      {
+        "key": "barDotLookahead",
+        "type": "integer",
+        "label": "Bar dot looks ahead (days)",
+        "min": 0,
+        "max": 31,
+        "step": 1,
+        "defaultValue": 0,
+        "description": "0 lights the dot for today only; 1 adds tomorrow, and so on."
+      },
+      {
+        "key": "dayTooltips",
+        "type": "boolean",
+        "label": "List events when hovering a day in the calendar",
+        "defaultValue": true
+      },
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Re-read Thunderbird every (seconds)",
+        "min": 60,
+        "max": 3600,
+        "step": 60,
+        "defaultValue": 300,
+        "description": "Thunderbird's own sync writes are also picked up within seconds; this is the fallback poll."
+      },
+      {
+        "key": "daysBack",
+        "type": "integer",
+        "label": "Load events from (days back)",
+        "min": 0,
+        "max": 730,
+        "step": 30,
+        "defaultValue": 90
+      },
+      {
+        "key": "daysAhead",
+        "type": "integer",
+        "label": "Load events up to (days ahead)",
+        "min": 30,
+        "max": 1460,
+        "step": 30,
+        "defaultValue": 400
+      }
+    ],
+    "aliases": [
+      "thunderclock",
+      "thunderbird",
+      "calendar",
+      "clock"
+    ]
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.clock"
+  }
+}
