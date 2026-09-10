@@ -63,6 +63,18 @@ is every 30 minutes by default), so the dots are as fresh as the last sync.
 Force a re-read: `omarchy-shell omarchy.clock refreshCalendar` (calls to the
 stock id are routed to the clone).
 
+## Compatibility
+
+Tracks the stock clock shipped with Omarchy 4.0.3. That release moved
+third-party bar widgets behind a bar facade whose `centerHoverRevealSuppressed`
+property is read-only; the panel now calls the bar's
+`setCenterHoverRevealSuppressed()` the way the stock clock does, with the
+direct assignment kept as a fallback for older shells. Before that change the
+popup could not be dismissed on 4.0.3: closing threw a `TypeError` before the
+panel was hidden. If a later Omarchy update breaks the popup, check
+`journalctl --user -t omarchy-shell` for errors naming `Panel.qml` and diff
+against `/usr/share/omarchy/shell/plugins/panels/clock/`.
+
 ## License
 
 MIT.
