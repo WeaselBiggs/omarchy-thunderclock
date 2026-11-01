@@ -65,15 +65,26 @@ stock id are routed to the clone).
 
 ## Compatibility
 
-Tracks the stock clock shipped with Omarchy 4.0.3. That release moved
-third-party bar widgets behind a bar facade whose `centerHoverRevealSuppressed`
-property is read-only; the panel now calls the bar's
-`setCenterHoverRevealSuppressed()` the way the stock clock does, with the
-direct assignment kept as a fallback for older shells. Before that change the
-popup could not be dismissed on 4.0.3: closing threw a `TypeError` before the
-panel was hidden. If a later Omarchy update breaks the popup, check
-`journalctl --user -t omarchy-shell` for errors naming `Panel.qml` and diff
-against `/usr/share/omarchy/shell/plugins/panels/clock/`.
+Tracks the stock clock shipped with Omarchy 4.0.6. Upstream changes folded in
+so far:
+
+- 4.0.3 moved third-party bar widgets behind a bar facade whose
+  `centerHoverRevealSuppressed` property is read-only; the panel calls the
+  bar's `setCenterHoverRevealSuppressed()` the way the stock clock does, with
+  the direct assignment kept as a fallback for older shells. Before that the
+  popup could not be dismissed: closing threw a `TypeError` before the panel
+  was hidden.
+- 4.0.6 qualifies the shell's `Color` singleton as `Commons.Color` so it no
+  longer collides with Qt 6.12's palette type, walks the month grid in UTC so
+  zones that start DST at midnight never repeat a day, and anchors the viewed
+  month at local noon. Thunderclock's own additions follow the same
+  qualification.
+
+To re-sync after an Omarchy update: extract the previous release's
+`usr/share/omarchy/shell/plugins/panels/clock/` from the package in
+`/var/cache/pacman/pkg/` as the merge base, use the newly installed copy as
+"theirs", and run `git merge-file` per file against this repo. If the popup
+breaks, check `journalctl --user -t quickshell` for errors naming `Panel.qml`.
 
 ## License
 

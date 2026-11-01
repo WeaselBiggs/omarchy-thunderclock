@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -186,7 +187,7 @@ BarWidget {
       width: Style.space(5)
       height: width
       radius: width / 2
-      color: Style.selectedStateColor(button.foreground, Color.accent)
+      color: Style.selectedStateColor(button.foreground, Commons.Color.accent)
       x: root.vertical
         ? Math.round((button.width - width) / 2)
         : Math.round((button.width + button.labelWidth) / 2) + Style.space(1)
