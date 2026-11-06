@@ -89,3 +89,11 @@ breaks, check `journalctl --user -t quickshell` for errors naming `Panel.qml`.
 ## License
 
 MIT.
+
+## Related plugins
+
+More of the same for the Omarchy shell, each installed with `omarchy plugin add <url> --enable`:
+
+- [omarchy-dock](https://github.com/WeaselBiggs/omarchy-dock) — the stock dock with an accent line under each icon whose app has a window open.
+- [omarchy-vapour](https://github.com/WeaselBiggs/omarchy-vapour) — playtime for Steam, Battle.net and anything else that opens a window, in the bar.
+- [omarchy-thermals](https://github.com/WeaselBiggs/omarchy-thermals) — system temperatures and fans from hwmon, with a panel listing every probe.
