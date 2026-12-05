@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dan.thunderclock",
   "name": "Thunderclock",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Forsythe McSquiddington",
   "license": "MIT",
   "description": "Thunderclock — the Omarchy clock and calendar popup with a dot on every day that has a Thunderbird event, and a nudge on the bar label when one is coming up.",

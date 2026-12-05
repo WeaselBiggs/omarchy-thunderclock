@@ -65,7 +65,7 @@ stock id are routed to the clone).
 
 ## Compatibility
 
-Tracks the stock clock shipped with Omarchy 4.0.6. Upstream changes folded in
+Tracks the stock clock shipped with Omarchy 4.6.0. Upstream changes folded in
 so far:
 
 - 4.0.3 moved third-party bar widgets behind a bar facade whose
@@ -79,6 +79,11 @@ so far:
   zones that start DST at midnight never repeat a day, and anchors the viewed
   month at local noon. Thunderclock's own additions follow the same
   qualification.
+- 4.6.0 replaces `SystemClock` with the stock `WallClock.qml` (shipped here
+  too), which re-reads the time after suspend through a `resync` IPC call,
+  formats dates in the Omarchy language, and stops the label shrinking on
+  click. The bar tooltip falls back to the stock "toggle format" hint when no
+  event is coming up.
 
 To re-sync after an Omarchy update: extract the previous release's
 `usr/share/omarchy/shell/plugins/panels/clock/` from the package in
